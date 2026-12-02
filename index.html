@@ -429,7 +429,7 @@ function renderHistory(){
   ul.innerHTML=S.history.map(function(h){
     var dec=DEC[h.pair]||3;
     return '<li class="hrow"><span class="pill '+(h.dir>0?'buy':'sell')+'">'+(h.dir>0?'▲ 買い':'▼ 売り')+'</span>'
-      +'<div class="main"><strong>'+esc(h.pair)+'</strong> <span class="small">'+(TF_LABEL[h.tf]||'')+' ・ 強度'+h.strength+(h.demo?' ・ デモ':'')+'</span><div class="small">'+h.inds.map(function(i){return IND_NAME[i];}).join('、')+'</div></div>'
+      +'<div class="main"><strong>'+esc(h.pair)+'</strong> <span class="small">'+(TF_LABEL[h.tf]||'')+' ・ 強度'+h.strength+(h.demo?' ・ デモ':'')+(h.server?' ・ 自動通知':'')+'</span><div class="small">'+h.inds.map(function(i){return IND_NAME[i];}).join('、')+'</div></div>'
       +'<div class="t"><div class="num">'+Number(h.price).toFixed(dec)+'</div>'+fmtTime(h.at)+'</div></li>';
   }).join('');
 }
@@ -541,6 +541,42 @@ async function preparePush(){
   }catch(e){hint.textContent='準備に失敗しました: '+((e&&e.message)?e.message:e);}
 }
 
+/* ---------- pushed notices -> history (service worker stores them, the app imports them) ---------- */
+var IND_KEY={};Object.keys(IND_NAME).forEach(function(k){IND_KEY[IND_NAME[k]]=k;});
+var TF_KEY={};Object.keys(TF_LABEL).forEach(function(k){TF_KEY[TF_LABEL[k]]=k;});
+function parsePushed(r){
+  var t=/^(買い|売り)シグナル\s+(\S+)$/.exec(r.title||'');
+  var b=/^(.+?)・強度(\d+)\((.+?)\)\s+([\d.]+)$/.exec(r.body||'');
+  if(!t||!b)return null;
+  var inds=b[3].split('、').map(function(n){return IND_KEY[n];}).filter(Boolean);
+  return{at:r.at,pair:t[2],tf:TF_KEY[b[1]]||S.cfg.tf,dir:t[1]==='買い'?1:-1,strength:+b[2],inds:inds,price:+b[4],demo:false,server:true};
+}
+function readPushLog(){
+  return new Promise(function(resolve){
+    try{
+      var req=indexedDB.open('fxs-push',1);
+      req.onupgradeneeded=function(){req.result.createObjectStore('log',{autoIncrement:true});};
+      req.onerror=function(){resolve([]);};
+      req.onsuccess=function(){
+        var db=req.result,tx=db.transaction('log','readwrite'),st=tx.objectStore('log'),out=[];
+        st.openCursor().onsuccess=function(ev){var c=ev.target.result;if(c){out.push(c.value);c.delete();c.continue();}};
+        tx.oncomplete=function(){db.close();resolve(out);};
+        tx.onerror=function(){db.close();resolve([]);};
+      };
+    }catch(e){resolve([]);}
+  });
+}
+async function importPushed(){
+  var rows=await readPushLog(),added=0;
+  rows.forEach(function(r){
+    var rec=parsePushed(r);if(!rec)return;
+    var dup=S.history.some(function(h){return !h.server&&h.pair===rec.pair&&h.dir===rec.dir&&Math.abs(h.at-rec.at)<30*60000;});
+    if(dup)return;
+    S.history.push(rec);added++;
+  });
+  if(added){S.history.sort(function(a,b){return b.at-a.at;});if(S.history.length>100)S.history.length=100;save('fxs.hist',S.history);renderHistory();}
+}
+
 /* ---------- boot ---------- */
 buildPairBox();syncForm();render();
 document.querySelector('.tabs').addEventListener('click',function(e){var b=e.target.closest('[data-tab]');if(b)setTab(b.getAttribute('data-tab'));});
@@ -570,6 +606,9 @@ $('btnCopyCfg').addEventListener('click',async function(){
   catch(e){ta.focus();ta.select();try{if(document.execCommand('copy'))done();else b.textContent='選択しました。手動でコピーしてください';}catch(e2){b.textContent='選択しました。手動でコピーしてください';}}
 });
 showServerCfg();
+importPushed();
+document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')importPushed();});
+if('serviceWorker' in navigator){navigator.serviceWorker.addEventListener('message',function(e){if(e.data&&e.data.type==='pushed')importPushed();});}
 if(notifyState()==='granted'&&!S.cfg.notify){S.cfg.notify=true;save('fxs.cfg',S.cfg);}
 setInterval(function(){
   updateStatus();
